@@ -1498,22 +1498,29 @@ function openAskHelp(id,ds){
     <div class="hpick">${cands.map(c=>`<label><input type="checkbox" data-ht="${esc(c.id)}" ${c.id===id?"checked":""}> <span><b style="font-family:var(--f-mono)">${esc(c.t||"–")}</b> ${esc(c.label)}</span></label>`).join("")}</div>
     ${cands.length>1?`<p style="margin:0;font-size:.85rem;color:var(--muted)">Kryss av flere for å spørre om alt i samme SMS.</p>`:""}
     ${hs.length?`<span style="font-size:.8rem;font-weight:700;color:var(--muted)">Hvem vil du spørre?</span><div class="hpick">${hs.map(h=>`<label><input type="checkbox" data-hh="${esc(h.id)}" checked> <span><b>${esc(h.name)}</b> <small style="color:var(--muted);font-family:var(--f-mono)">${esc(h.phone)}</small></span></label>`).join("")}</div>
-      <p style="margin:0;font-size:.85rem;color:var(--muted)">Spør du flere, får den som svarer ja først oppdraget.</p>`
+      <p style="margin:0;font-size:.85rem;color:var(--muted)">Spør du flere, får den som svarer ja først oppdraget.</p>
+      <button type="button" class="fold" id="hq-add" style="align-self:flex-start;padding:0;text-decoration:underline">+ Ny hjelper</button>
+      <div class="row2" id="hq-new" hidden><label class="f">Navn<input id="hq-name" placeholder="F.eks. Bestemor Kari" maxlength="40"></label><label class="f">Mobil<input id="hq-phone" type="tel" inputmode="tel" placeholder="912 34 567" maxlength="20"></label></div>`
     :`<p style="margin:0">Du har ingen hjelpere ennå. Legg inn besteforeldre eller andre du kan spørre:</p>
-      <div class="row2"><label class="f">Navn<input id="hq-name" placeholder="F.eks. Bestemor Kari" maxlength="40"></label><label class="f">Mobil<input id="hq-phone" type="tel" inputmode="tel" placeholder="912 34 567" maxlength="20"></label></div>`}
+      <div class="row2" id="hq-new"><label class="f">Navn<input id="hq-name" placeholder="F.eks. Bestemor Kari" maxlength="40"></label><label class="f">Mobil<input id="hq-phone" type="tel" inputmode="tel" placeholder="912 34 567" maxlength="20"></label></div>`}
     <p class="auth-err" id="help-err" hidden></p>`;
   $("#help-foot").innerHTML=`<button type="button" class="btn" data-close>Avbryt</button><button type="button" class="btn sms" id="help-go">Lag SMS</button>`;
+  const add=$("#hq-add"); if(add) add.onclick=()=>{ add.hidden=true; $("#hq-new").hidden=false; $("#hq-name").focus(); };
   if(!d.open) d.showModal();
 }
 async function sendAskHelp(){
   const err=$("#help-err"); err.hidden=true;
   try{
-    if(!(S.helpers||[]).length){
-      const name=$("#hq-name").value.trim(), phone=$("#hq-phone").value.trim();
-      if(!name||!phone){ err.textContent="Skriv navn og mobilnummer."; err.hidden=false; return; }
-      const j=await api("/api/helpers",{method:"PUT",body:{helpers:[{name,phone}]}}); S.helpers=j.helpers; if(S.me) S.me.family.settings.helpers=j.helpers;
+    // Ny hjelper skrevet inn i dialogen: lagres og spørres sammen med de som er krysset av
+    const nb=$("#hq-new"), name=nb&&!nb.hidden?$("#hq-name").value.trim():"", phone=nb&&!nb.hidden?$("#hq-phone").value.trim():"";
+    const noneYet=!(S.helpers||[]).length;
+    if((name||phone||noneYet)&&!(name&&phone)){ err.textContent="Skriv navn og mobilnummer til den nye hjelperen."; err.hidden=false; return; }
+    const before=new Set((S.helpers||[]).map(h=>h.id));
+    let ids=[...document.querySelectorAll("[data-hh]:checked")].map(x=>x.dataset.hh);
+    if(name&&phone){
+      const j=await api("/api/helpers",{method:"PUT",body:{helpers:[...(S.helpers||[]),{name,phone}]}}); S.helpers=j.helpers; if(S.me) S.me.family.settings={...(S.me.family.settings||{}),helpers:j.helpers};
+      ids=ids.concat(j.helpers.filter(h=>!before.has(h.id)).map(h=>h.id));
     }
-    const ids=(S.helpers.length&&document.querySelector("[data-hh]"))?[...document.querySelectorAll("[data-hh]:checked")].map(x=>x.dataset.hh):S.helpers.map(h=>h.id);
     if(!ids.length){ err.textContent="Velg minst én hjelper."; err.hidden=false; return; }
     $("#help-go").disabled=true;
     const tids=[...document.querySelectorAll("[data-ht]:checked")].map(x=>x.dataset.ht);
