@@ -121,6 +121,15 @@ async function migrate() {
       primary key (family_id, chore_id, week)
     );
     alter table chore_runs add column if not exists direct boolean not null default false;
+    -- Oppgaver som gjøres flere ganger i uken: én rad per gang (n = 1, 2, …)
+    alter table chore_runs add column if not exists n smallint not null default 1;
+    do $$ begin
+      if not exists (select 1 from information_schema.key_column_usage
+                     where table_schema = current_schema() and table_name = 'chore_runs' and constraint_name = 'chore_runs_pkey' and column_name = 'n') then
+        alter table chore_runs drop constraint chore_runs_pkey;
+        alter table chore_runs add primary key (family_id, chore_id, week, n);
+      end if;
+    end $$;
     create table if not exists photos (
       id uuid primary key default gen_random_uuid(),
       family_id uuid not null references families(id) on delete cascade,
@@ -1071,6 +1080,7 @@ function cleanChore(b, existing) {
     assignee: clean(String(b.assignee || ""), 40),
     repeat: b.repeat === "once" ? "once" : "weekly",
     photo: b.photo !== false,
+    times: Math.max(1, Math.min(7, parseInt(b.times, 10) || 1)), // antall ganger per uke; beløpet gjelder hele uken
     note: clean(b.note, 200),
     fromWeek: validWeek(b.fromWeek) ? b.fromWeek : (existing && existing.fromWeek) || currentWeek(),
     archivedAfter: existing && existing.archivedAfter ? existing.archivedAfter : null,
@@ -1099,14 +1109,14 @@ app.get("/api/chores", wrap(auth), wrap(async (req, res) => {
   const ch = await pool.query(`select id, data from chores where family_id = $1`, [req.user.family_id]);
   const chores = ch.rows.map((r) => ({ id: r.id, ...r.data })).filter((c) => choreActive(c, week));
   const runs = await pool.query(
-    `select chore_id, member_id, status, claimed_at, done_at, photo_id, reviewed_at, comment from chore_runs where family_id = $1 and week = $2`,
+    `select chore_id, n, member_id, status, claimed_at, done_at, photo_id, reviewed_at, comment from chore_runs where family_id = $1 and week = $2`,
     [req.user.family_id, week]
   );
   const pay = await pool.query(`select member_id, amount, paid_at from payouts where family_id = $1 and week = $2`, [req.user.family_id, week]);
   res.json({
     week, currentWeek: currentWeek(), settings,
     chores: chores.sort((a, b) => (a.created || 0) - (b.created || 0)),
-    runs: runs.rows.map((r) => ({ choreId: r.chore_id, memberId: r.member_id, status: r.status, claimedAt: r.claimed_at, doneAt: r.done_at, photoId: r.photo_id, reviewedAt: r.reviewed_at, comment: r.comment,
+    runs: runs.rows.map((r) => ({ choreId: r.chore_id, n: r.n, memberId: r.member_id, status: r.status, claimedAt: r.claimed_at, doneAt: r.done_at, photoId: r.photo_id, reviewedAt: r.reviewed_at, comment: r.comment,
       expiresAt: r.status === "claimed" && r.claimed_at ? new Date(new Date(r.claimed_at).getTime() + settings.claimHours * 3600e3) : null })),
     payouts: pay.rows.map((p) => ({ memberId: p.member_id, amount: p.amount, paidAt: p.paid_at })),
   });
@@ -1145,13 +1155,18 @@ app.delete("/api/chores/:id", wrap(auth), parentOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// :id kan være «oppgave~n» for gang nummer n av en oppgave som gjøres flere ganger i uken
 async function loadChore(req, res) {
-  const id = clean(req.params.id, 60);
+  const [id0, n0] = clean(req.params.id, 60).split("~");
+  const id = id0, nRaw = parseInt(n0 || "1", 10);
   const week = validWeek(req.body && req.body.week) ? req.body.week : currentWeek();
   const ex = await pool.query(`select data from chores where family_id = $1 and id = $2`, [req.user.family_id, id]);
   if (!ex.rows[0] || !choreActive(ex.rows[0].data, week)) { res.status(404).json({ error: "Fant ikke oppgaven denne uken." }); return null; }
-  const run = await pool.query(`select * from chore_runs where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, id, week]);
-  return { id, week, chore: ex.rows[0].data, run: run.rows[0] || null };
+  const times = ex.rows[0].data.times || 1;
+  if (!(nRaw >= 1 && nRaw <= times)) { res.status(404).json({ error: "Fant ikke oppgaven denne uken." }); return null; }
+  const n = nRaw; // heltall 1–7, trygt å bruke i spørringene under
+  const run = await pool.query(`select * from chore_runs where family_id = $1 and chore_id = $2 and week = $3 and n = $4`, [req.user.family_id, id, week, n]);
+  return { id, n, week, chore: ex.rows[0].data, run: run.rows[0] || null };
 }
 async function memberOk(familyId, memberId) {
   const f = await pool.query(`select members from families where id = $1`, [familyId]);
@@ -1174,7 +1189,7 @@ app.post("/api/chores/:id/claim", wrap(auth), wrap(async (req, res) => {
   const open = await pool.query(`select count(*)::int n from chore_runs where family_id = $1 and member_id = $2 and status = 'claimed'`, [req.user.family_id, mid]);
   if (open.rows[0].n >= st.maxOpenClaims) return res.status(409).json({ error: `Gjør ferdig det du har tatt først (maks ${st.maxOpenClaims} om gangen).` });
   try {
-    await pool.query(`insert into chore_runs (family_id, chore_id, week, member_id, status, claimed_at) values ($1, $2, $3, $4, 'claimed', now())`, [req.user.family_id, c.id, c.week, mid]);
+    await pool.query(`insert into chore_runs (family_id, chore_id, week, n, member_id, status, claimed_at) values ($1, $2, $3, ${c.n}, $4, 'claimed', now())`, [req.user.family_id, c.id, c.week, mid]);
   } catch { return res.status(409).json({ error: "Noen andre var først." }); }
   res.json({ ok: true });
 }));
@@ -1183,7 +1198,7 @@ app.post("/api/chores/:id/release", wrap(auth), wrap(async (req, res) => {
   const c = await loadChore(req, res); if (!c) return;
   if (!c.run || c.run.status !== "claimed") return res.json({ ok: true });
   if (req.user.kind === "child" && c.run.member_id !== req.user.member_id) return res.status(403).json({ error: "Det er ikke din oppgave." });
-  await pool.query(`delete from chore_runs where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, c.id, c.week]);
+  await pool.query(`delete from chore_runs where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`, [req.user.family_id, c.id, c.week]);
   res.json({ ok: true });
 }));
 
@@ -1214,12 +1229,12 @@ app.post("/api/chores/:id/done", wrap(auth), wrap(async (req, res) => {
   if (!mid) return res.status(400).json({ error: "Velg hvem som gjorde oppgaven." });
   if (c.run && c.run.photo_id) await pool.query(`delete from photos where id = $1`, [c.run.photo_id]);
   await pool.query(
-    `insert into chore_runs (family_id, chore_id, week, member_id, status, claimed_at, done_at, photo_id)
-     values ($1, $2, $3, $4, $6, now(), now(), $5)
-     on conflict (family_id, chore_id, week) do update set member_id = excluded.member_id, status = excluded.status, done_at = now(), photo_id = excluded.photo_id, comment = null, reviewed_at = null, reviewed_by = null, direct = false`,
+    `insert into chore_runs (family_id, chore_id, week, n, member_id, status, claimed_at, done_at, photo_id)
+     values ($1, $2, $3, ${c.n}, $4, $6, now(), now(), $5)
+     on conflict (family_id, chore_id, week, n) do update set member_id = excluded.member_id, status = excluded.status, done_at = now(), photo_id = excluded.photo_id, comment = null, reviewed_at = null, reviewed_by = null, direct = false`,
     [req.user.family_id, c.id, c.week, mid, photoId, direct ? "approved" : "pending"]
   );
-  if (direct) await pool.query(`update chore_runs set reviewed_by = $4, reviewed_at = now(), direct = true where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, c.id, c.week, req.user.id]);
+  if (direct) await pool.query(`update chore_runs set reviewed_by = $4, reviewed_at = now(), direct = true where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`, [req.user.family_id, c.id, c.week, req.user.id]);
   res.json({ ok: true });
 }));
 
@@ -1228,7 +1243,7 @@ app.post("/api/chores/:id/review", wrap(auth), parentOnly, wrap(async (req, res)
   if (!c.run || c.run.status === "claimed") return res.status(400).json({ error: "Oppgaven er ikke meldt ferdig." });
   const approve = !!req.body.approve;
   await pool.query(
-    `update chore_runs set status = $4, reviewed_by = $5, reviewed_at = now(), comment = $6 where family_id = $1 and chore_id = $2 and week = $3`,
+    `update chore_runs set status = $4, reviewed_by = $5, reviewed_at = now(), comment = $6 where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`,
     [req.user.family_id, c.id, c.week, approve ? "approved" : "rejected", req.user.id, clean(req.body.comment, 200) || null]
   );
   res.json({ ok: true });
@@ -1243,10 +1258,10 @@ app.post("/api/chores/:id/unapprove", wrap(auth), parentOnly, wrap(async (req, r
   if (paid.rows[0]) return res.status(409).json({ error: "Ukelønnen er allerede markert som utbetalt. Angre utbetalingen først." });
   if (c.run.direct) {
     if (c.run.photo_id) await pool.query(`delete from photos where id = $1`, [c.run.photo_id]);
-    if (c.chore.kind === "pool") await pool.query(`update chore_runs set status = 'claimed', done_at = null, reviewed_at = null, reviewed_by = null, direct = false, photo_id = null, claimed_at = now() where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, c.id, c.week]);
-    else await pool.query(`delete from chore_runs where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, c.id, c.week]);
+    if (c.chore.kind === "pool") await pool.query(`update chore_runs set status = 'claimed', done_at = null, reviewed_at = null, reviewed_by = null, direct = false, photo_id = null, claimed_at = now() where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`, [req.user.family_id, c.id, c.week]);
+    else await pool.query(`delete from chore_runs where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`, [req.user.family_id, c.id, c.week]);
   } else {
-    await pool.query(`update chore_runs set status = 'pending', reviewed_at = null, reviewed_by = null where family_id = $1 and chore_id = $2 and week = $3`, [req.user.family_id, c.id, c.week]);
+    await pool.query(`update chore_runs set status = 'pending', reviewed_at = null, reviewed_by = null where family_id = $1 and chore_id = $2 and week = $3 and n = ${c.n}`, [req.user.family_id, c.id, c.week]);
   }
   res.json({ ok: true });
 }));

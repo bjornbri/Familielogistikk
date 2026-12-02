@@ -685,7 +685,11 @@ body.authing > header,body.authing > .wrap,body.authing .bottombar{display:none}
         <button type="button" data-kind="fixed" aria-pressed="true">Fast oppgave</button><button type="button" data-kind="pool" aria-pressed="false">Oppgavebørs (først til mølla)</button></div></div>
       <div class="f" id="chore-who-row" style="display:flex;flex-direction:column;gap:6px;font-size:.8rem;font-weight:700;color:var(--muted)">Hvem<div class="pick" id="chore-who"></div></div>
       <div class="row2">
-        <label class="f">Betaling (kr)<input id="chore-amount" type="number" min="0" max="10000" step="5" inputmode="numeric" placeholder="0"></label>
+        <label class="f">Ganger per uke<select id="chore-times"><option value="1">1 gang</option><option value="2">2 ganger</option><option value="3">3 ganger</option><option value="4">4 ganger</option><option value="5">5 ganger</option><option value="6">6 ganger</option><option value="7">7 ganger</option></select></label>
+        <label class="f"><span id="chore-amount-l">Betaling (kr)</span><input id="chore-amount" type="number" min="0" max="10000" step="5" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <p id="chore-per" style="margin:0;font-size:.85rem;color:var(--muted)" hidden></p>
+      <div class="row2">
         <label class="f">Gjentas<select id="chore-repeat"><option value="weekly">Hver uke</option><option value="once">Bare denne uken</option></select></label>
       </div>
       <label class="f" style="flex-direction:row;align-items:center;gap:8px;font-size:.92rem;color:var(--ink);font-weight:400"><input id="chore-photo" type="checkbox" checked style="width:auto"> Krever bilde som bevis</label>
@@ -1587,7 +1591,7 @@ let chLoading=null;
 async function loadChores(quiet){
   const wk=S.view==="chores"?weekKey(S.anchor):weekKey(today());
   if(chLoading===wk) return; chLoading=wk;
-  try{ const j=await api("/api/chores?week="+wk); S.ch=j; if(!quiet||S.view==="chores"||S.view==="day"||S.board) render(); }
+  try{ const j=await api("/api/chores?week="+wk); j.choresRaw=j.chores; j.chores=expandChores(j.chores,j.runs); S.ch=j; if(!quiet||S.view==="chores"||S.view==="day"||S.board) render(); }
   catch(e){ if(e.status!==401&&S.view==="chores") toast(e.error); }
   finally{ if(chLoading===wk) chLoading=null; }
 }
@@ -1596,7 +1600,25 @@ function kids(){
   if(ch){ ch.chores.forEach(c=>{ if(c.kind==="fixed"&&c.assignee) ids.add(c.assignee); }); ch.runs.forEach(r=>ids.add(r.memberId)); Object.keys(ch.settings.allowance||{}).forEach(k=>ids.add(k)); }
   return S.members.filter(m=>ids.has(m.id));
 }
-const runOf=c=>S.ch&&S.ch.runs.find(r=>r.choreId===c.id)||null;
+// En oppgave som gjøres flere ganger i uken vises som én rad per gang («Tømme oppvaskmaskinen 2/5»).
+// Hver gang har id «oppgave~n» (gang 1 beholder vanlig id), og ukebeløpet fordeles likt på gangene.
+function expandChores(list,runs){
+  const out=[];
+  for(const c of list){
+    const t=Math.max(1,c.times||1);
+    if(t===1){ out.push({...c,baseId:c.id,slot:1}); continue; }
+    const per=Math.floor((c.amount||0)/t), rest=(c.amount||0)-per*t;
+    let freeShown=false;
+    for(let n=1;n<=t;n++){
+      const taken=runs.some(r=>r.choreId===c.id&&(r.n||1)===n);
+      // I børsen vises bare gangene som er tatt, pluss neste ledige
+      if(c.kind==="pool"&&!taken){ if(freeShown) continue; freeShown=true; }
+      out.push({...c,id:n===1?c.id:c.id+"~"+n,baseId:c.id,slot:n,slots:t,title:`${c.title} ${n}/${t}`,amount:per+(n<=rest?1:0),weekAmount:c.amount||0});
+    }
+  }
+  return out;
+}
+const runOf=c=>S.ch&&S.ch.runs.find(r=>r.choreId===(c.baseId||c.id)&&(r.n||1)===(c.slot||1))||null;
 function payFor(mid){
   const ch=S.ch; if(!ch) return {earned:0,pending:0,fixedDone:0,fixedTotal:0,base:0,baseMax:0};
   const fixed=ch.chores.filter(c=>c.kind==="fixed"&&c.assignee===mid);
@@ -1626,7 +1648,7 @@ function choreRow(c,mid){
   if(r&&r.status==="rejected"&&r.comment) parts.push(esc(r.comment));
   if(c.photo) parts.push("📷 bilde");
   if(c.kind==="fixed"&&(!r||r.status==="claimed")) parts.push("ikke utført");
-  return `<div class="crow"><button class="ct" ${isParent()?`data-chedit="${esc(c.id)}"`:""}><b>${esc(c.title)}</b><span>${parts.join(" · ")||"&nbsp;"}</span></button>${statusCell(c,r,mid)}</div>`;
+  return `<div class="crow"><button class="ct" ${isParent()?`data-chedit="${esc(c.baseId||c.id)}"`:""}><b>${esc(c.title)}</b><span>${parts.join(" · ")||"&nbsp;"}</span></button>${statusCell(c,r,mid)}</div>`;
 }
 function renderChores(){
   const ch=S.ch; const wk=weekKey(S.anchor);
@@ -1644,7 +1666,7 @@ function renderChores(){
   const pend=ch.runs.filter(r=>r.status==="pending");
   if(parent&&pend.length){
     h+=`<section class="ch-sec"><h2>Venter på godkjenning <small>${pend.length}</small></h2>`;
-    for(const r of pend){ const c=ch.chores.find(x=>x.id===r.choreId); if(!c) continue; const m=member(r.memberId);
+    for(const r of pend){ const c=ch.chores.find(x=>(x.baseId||x.id)===r.choreId&&(x.slot||1)===(r.n||1)); if(!c) continue; const m=member(r.memberId);
       h+=`<div class="review"><button class="ph" ${r.photoId?`data-photo="${esc(r.photoId)}" data-phc="${esc(c.id)}" style="background-image:url('/api/photos/${esc(r.photoId)}')" aria-label="Vis bilde"`:"disabled"}>${r.photoId?"":"Uten bilde"}</button>
         <div class="rb2"><b>${esc(m?m.name:"Noen")}: ${esc(c.title)}</b><span>${c.amount?kr(c.amount)+" · ":""}levert ${esc(r.doneAt?new Intl.DateTimeFormat("nb-NO",{weekday:"short",hour:"2-digit",minute:"2-digit"}).format(new Date(r.doneAt)):"")}</span>
         <div class="cbtns" style="justify-content:flex-start"><button class="act" data-chok="${esc(c.id)}">Godkjenn</button><button class="act light" data-chno="${esc(c.id)}">Ikke godkjent</button></div></div></div>`; }
@@ -1676,10 +1698,10 @@ function renderChores(){
   h+=`<section class="ch-sec"><h2>Oppgavebørs <small>først til mølla · maks ${ch.settings.maxOpenClaims} om gangen · ${ch.settings.claimHours} t frist</small></h2>`;
   if(!pool.length) h+=`<div class="ch-empty"><span>Ingen ekstraoppgaver ute nå.</span></div>`;
   else h+=`<div class="pool">${pool.map(c=>{ const r=runOf(c);
-      if(!r) return `<div class="crow"><button class="ct" ${parent?`data-chedit="${esc(c.id)}"`:""}><b>${esc(c.title)}</b><span><span class="amt">${kr(c.amount||0)}</span>${c.photo?" · 📷 bilde":""}</span></button><button class="act take" data-claim="${esc(c.id)}">Jeg tar den</button></div>`;
+      if(!r) return `<div class="crow"><button class="ct" ${parent?`data-chedit="${esc(c.baseId||c.id)}"`:""}><b>${esc(c.title)}</b><span><span class="amt">${kr(c.amount||0)}</span>${c.photo?" · 📷 bilde":""}</span></button><button class="act take" data-claim="${esc(c.id)}">Jeg tar den</button></div>`;
       const m=member(r.memberId);
       const st=r.status==="claimed"?`Reservert av ${esc(m?m.name:"noen")}`:r.status==="pending"?`${esc(m?m.name:"Noen")} · venter på godkjenning`:r.status==="approved"?`✓ ${esc(m?m.name:"Noen")} · godkjent`:`${esc(m?m.name:"Noen")} · ikke godkjent`;
-      return `<div class="crow"><button class="ct" ${parent?`data-chedit="${esc(c.id)}"`:""}><b>${esc(c.title)}</b><span><span class="amt">${kr(c.amount||0)}</span> · ${st}</span></button>${r.status==="claimed"&&canActFor(r.memberId)?statusCell(c,r,r.memberId):(r.status==="rejected"&&canActFor(r.memberId)?statusCell(c,r,r.memberId):"")}</div>`; }).join("")}</div>`;
+      return `<div class="crow"><button class="ct" ${parent?`data-chedit="${esc(c.baseId||c.id)}"`:""}><b>${esc(c.title)}</b><span><span class="amt">${kr(c.amount||0)}</span> · ${st}</span></button>${r.status==="claimed"&&canActFor(r.memberId)?statusCell(c,r,r.memberId):(r.status==="rejected"&&canActFor(r.memberId)?statusCell(c,r,r.memberId):"")}</div>`; }).join("")}</div>`;
   h+=`</section>`;
   if(parent){
     h+=`<div class="cbtns" style="justify-content:flex-start"><button class="act" data-act="chore-new">+ Ny oppgave</button></div>`;
@@ -1777,7 +1799,7 @@ let choreEdit=null;
 function openChore(c){
   choreEdit=c?{...c}:{id:"c"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:"",kind:"fixed",assignee:"",amount:0,repeat:"weekly",photo:true};
   const isNew=!c; $("#chore-h").textContent=isNew?"Ny oppgave":"Endre oppgave";
-  $("#chore-title").value=choreEdit.title; $("#chore-amount").value=choreEdit.amount||""; $("#chore-repeat").value=choreEdit.repeat; $("#chore-photo").checked=choreEdit.photo!==false;
+  $("#chore-title").value=choreEdit.title; $("#chore-amount").value=choreEdit.amount||""; $("#chore-times").value=String(choreEdit.times||1); $("#chore-repeat").value=choreEdit.repeat; $("#chore-photo").checked=choreEdit.photo!==false;
   drawChoreForm(); const del=$("#chore-del"); del.hidden=isNew; del.textContent="Slett"; del.dataset.armed="";
   $("#dlg-chore").showModal(); setTimeout(()=>$("#chore-title").focus(),30);
 }
@@ -1787,16 +1809,25 @@ function drawChoreForm(){
   $("#chore-who-row").hidden=x.kind!=="fixed";
   const ks=S.members.filter(m=>m.kid).length?S.members.filter(m=>m.kid):S.members;
   $("#chore-who").innerHTML=ks.map(m=>`<button type="button" data-cw="${esc(m.id)}" aria-pressed="${x.assignee===m.id}"><span class="dot" style="background:var(--m${m.c})"></span>${esc(m.name)}</button>`).join("");
+  drawChorePer();
   $("#chore-hint").textContent=x.kind==="pool"?"Legges i børsen. Det barnet som trykker «Jeg tar den» først, får den.":"Bare dette barnet kan gjøre den. Teller med i ukelønnen.";
 }
+// Viser hva barnet får per gang når oppgaven gjøres flere ganger i uken
+function drawChorePer(){
+  const t=parseInt($("#chore-times").value,10)||1, a=parseInt($("#chore-amount").value,10)||0, el=$("#chore-per");
+  $("#chore-amount-l").textContent=t>1?"Betaling for hele uken (kr)":"Betaling (kr)";
+  el.hidden=t<2; if(t<2) return;
+  el.textContent=a?`${kr(a)} for ${t} ganger, altså ${kr(Math.floor(a/t))}${a%t?"–"+kr(Math.floor(a/t)+1):""} per gang. Hver gang godkjennes for seg.`:`Oppgaven vises ${t} ganger i uken, og hver gang godkjennes for seg.`;
+}
+$("#chore-times").addEventListener("change",drawChorePer); $("#chore-amount").addEventListener("input",drawChorePer);
 $("#chore-kind").addEventListener("click",e=>{ const b=e.target.closest("[data-kind]"); if(!b) return; choreEdit.kind=b.dataset.kind; drawChoreForm(); });
 $("#chore-who").addEventListener("click",e=>{ const b=e.target.closest("[data-cw]"); if(!b) return; choreEdit.assignee=b.dataset.cw; drawChoreForm(); });
 $("#choreform").addEventListener("submit",async ev=>{
   ev.preventDefault(); const x=choreEdit;
-  x.title=$("#chore-title").value.trim(); x.amount=parseInt($("#chore-amount").value,10)||0; x.repeat=$("#chore-repeat").value; x.photo=$("#chore-photo").checked;
+  x.title=$("#chore-title").value.trim(); x.amount=parseInt($("#chore-amount").value,10)||0; x.times=parseInt($("#chore-times").value,10)||1; x.repeat=$("#chore-repeat").value; x.photo=$("#chore-photo").checked;
   if(!x.title){ toast("Gi oppgaven et navn"); return; }
   if(x.kind==="fixed"&&!x.assignee){ toast("Velg hvem oppgaven gjelder"); return; }
-  const body={...x}; delete body.id; if(!S.ch.chores.some(c=>c.id===x.id)) body.fromWeek=S.ch.week;
+  const body={...x}; delete body.id; if(!(S.ch.choresRaw||S.ch.chores).some(c=>c.id===x.id)) body.fromWeek=S.ch.week;
   $("#dlg-chore").close();
   try{ await api(`/api/chores/${encodeURIComponent(x.id)}`,{method:"PUT",body}); toast("Oppgaven er lagret"); }catch(e){ if(e.status!==401) toast(e.error); }
   await loadChores();
@@ -1840,7 +1871,7 @@ document.addEventListener("click",async e=>{
   if(b.dataset.chrel){ return chorePost(`/api/chores/${encodeURIComponent(b.dataset.chrel)}/release`,{},"Oppgaven er tilbake i børsen"); }
   if(b.dataset.chok||b.dataset.chno){ const id=b.dataset.chok||b.dataset.chno; if($("#dlg-photo").open) $("#dlg-photo").close(); const ok=!!b.dataset.chok; await chorePost(`/api/chores/${encodeURIComponent(id)}/review`,{approve:ok},ok?"":"Markert som ikke godkjent"); if(ok) toast("Godkjent ✓","Angre",()=>undoApprove(id)); return; }
   if(b.dataset.claim){ return claim(b.dataset.claim); }
-  if(b.dataset.chedit){ const c=S.ch.chores.find(x=>x.id===b.dataset.chedit); if(c) openChore(c); return; }
+  if(b.dataset.chedit){ const c=(S.ch.choresRaw||S.ch.chores).find(x=>x.id===b.dataset.chedit); if(c) openChore(c); return; }
   if(b.dataset.pay||b.dataset.unpay){ const mid=b.dataset.pay||b.dataset.unpay;
     try{ await api("/api/payouts",{method:"POST",body:{week:S.ch.week,memberId:mid,amount:+b.dataset.amt||0,paid:!!b.dataset.pay}}); toast(b.dataset.pay?"Markert som utbetalt":"Utbetaling angret"); }catch(x){ if(x.status!==401) toast(x.error); }
     return loadChores(); }
