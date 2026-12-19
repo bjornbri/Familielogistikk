@@ -49,6 +49,9 @@ function sslFor(url) {
 const DB_SCHEMA = /^[a-z_][a-z0-9_]{0,40}$/.test(process.env.DB_SCHEMA || "") ? process.env.DB_SCHEMA : "";
 const pool = new Pool({ connectionString: DATABASE_URL, ssl: sslFor(DATABASE_URL), max: 5, ...(DB_SCHEMA ? { options: `-c search_path=${DB_SCHEMA},public` } : {}) });
 
+// En tilkobling som faller ut (f.eks. når databasen startes på nytt) skal ikke krasje appen
+pool.on("error", (e) => console.error("Databasetilkobling feilet:", e.message));
+
 // ---------- schema ----------
 async function migrate() {
   if (DB_SCHEMA) await pool.query(`create schema if not exists ${DB_SCHEMA}`);
@@ -273,6 +276,18 @@ function throttle(limit, windowMs) {
 const app = express();
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
+
+// Når databasen ikke svarer ved oppstart, kjører appen likevel videre: den viser en
+// vennlig feilside, /healthz svarer 503, og den prøver å koble til igjen hvert 15. sekund.
+let dbReady = false, dbError = "";
+app.use((req, res, next) => {
+  if (dbReady || req.path === "/healthz" || /\.(png|svg|ico|webmanifest|js|css|woff2?)$/.test(req.path)) return next();
+  res.setHeader("Cache-Control", "no-store");
+  if (req.path.startsWith("/api/")) return res.status(503).json({ error: "Tumli er utilgjengelig akkurat nå. Prøv igjen om litt." });
+  res.status(503).type("html").send(`<!doctype html><html lang="nb"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><title>Tumli</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#F1F4F3;color:#16302B;font:17px/1.5 system-ui,sans-serif;padding:24px}@media (prefers-color-scheme:dark){body{background:#0E1917;color:#E3ECE9}}main{max-width:420px}h1{font-size:1.6rem;margin:0 0 8px}p{margin:0 0 10px;opacity:.8}</style></head>
+<body><main><h1>Tumli er nede akkurat nå</h1><p>Vi får ikke kontakt med databasen. Ingenting av det du har lagt inn er borte.</p><p>Siden prøver igjen av seg selv hvert 30. sekund.</p></main></body></html>`);
+});
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "same-origin");
@@ -1526,7 +1541,8 @@ app.get("/healthz", async (req, res) => {
   let db = false;
   try { await Promise.race([pool.query("select 1"), new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 3000))]); db = true; } catch {}
   res.setHeader("Cache-Control", "no-store");
-  res.status(db ? 200 : 503).json({ ok: db, db, version: VERSION, env: APP_ENV, uptimeMin: Math.round((Date.now() - STARTED) / 60000) });
+  const ok = db && dbReady;
+  res.status(ok ? 200 : 503).json({ ok, db, ready: dbReady, ...(dbReady ? {} : { error: (dbError.split(" ")[0] || "venter").slice(0, 40) }), version: VERSION, env: APP_ENV, uptimeMin: Math.round((Date.now() - STARTED) / 60000) });
 });
 
 // Driftsmelding som vises i appen for alle (settes fra /admin)
@@ -1566,6 +1582,17 @@ setInterval(() => {
   pool.query(`delete from password_resets where expires_at < now() - interval '1 day'; delete from activity where day < now() - interval '400 days'; delete from sessions where expires_at < now(); delete from invites where expires_at < now() - interval '30 days'; delete from notes where data->>'date' < to_char(now() - interval '30 days', 'YYYY-MM-DD'); delete from confirmations where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); delete from help_requests where expires_at < now() - interval '30 days'; delete from skips where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); update chore_runs set photo_id = null where photo_id in (select id from photos where created_at < now() - interval '30 days'); delete from photos where created_at < now() - interval '30 days'`).catch(() => {});
 }, 3600e3);
 
-migrate()
-  .then(() => app.listen(PORT, () => console.log(`Tumli kjører på port ${PORT} (${APP_ENV}, versjon ${VERSION}${Sentry ? ", Sentry på" : ""})`)))
-  .catch((e) => { console.error("Klarte ikke å sette opp databasen:", e); process.exit(1); });
+app.listen(PORT, () => console.log(`Tumli kjører på port ${PORT} (${APP_ENV}, versjon ${VERSION}${Sentry ? ", Sentry på" : ""})`));
+async function connectDb() {
+  try {
+    await migrate();
+    dbReady = true; dbError = "";
+    console.log("Databasen er klar.");
+  } catch (e) {
+    const msg = e && (e.code ? `${e.code} ${e.message}` : e.message) || String(e);
+    if (msg !== dbError) { console.error("Får ikke kontakt med databasen (prøver igjen hvert 15. sekund):", msg); if (Sentry) Sentry.captureException(e); }
+    dbError = msg;
+    setTimeout(connectDb, 15000);
+  }
+}
+connectDb();
