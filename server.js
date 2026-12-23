@@ -98,6 +98,18 @@ async function migrate() {
       event_count int not null default 0,
       created_at timestamptz not null default now()
     );
+    -- Google Kalender: tilgang lagres kryptert, og hver valgt kalender blir et abonnement (feeds.kind = 'gcal')
+    create table if not exists google_tokens (
+      id uuid primary key default gen_random_uuid(),
+      family_id uuid not null references families(id) on delete cascade,
+      user_id uuid references users(id) on delete cascade,
+      email text not null default '',
+      refresh_enc text not null,
+      created_at timestamptz not null default now()
+    );
+    alter table feeds add column if not exists kind text not null default 'ics';
+    alter table feeds add column if not exists gcal_id text;
+    alter table feeds add column if not exists token_id uuid references google_tokens(id) on delete cascade;
     alter table users add column if not exists kind text not null default 'parent';
     alter table users add column if not exists member_id text;
     alter table invites add column if not exists kind text not null default 'parent';
@@ -1403,8 +1415,7 @@ function feedEventsFromIcs(text) {
 }
 async function syncFeed(feed) {
   try {
-    const text = await fetchIcs(feed.url);
-    const evs = feedEventsFromIcs(text);
+    const evs = feed.kind === "gcal" ? await gcalEvents(feed) : feedEventsFromIcs(await fetchIcs(feed.url));
     const client = await pool.connect();
     try {
       await client.query("begin");
@@ -1424,7 +1435,106 @@ async function syncFeed(feed) {
     return { ok: false, error: msg };
   }
 }
-const feedRow = (f) => ({ id: f.id, name: f.name, who: f.who, host: (() => { try { return new URL(f.url).hostname; } catch { return ""; } })(), lastSync: f.last_sync, error: f.last_error, count: f.event_count });
+const feedRow = (f) => ({ id: f.id, name: f.name, who: f.who, kind: f.kind || "ics", host: f.kind === "gcal" ? "Google Kalender" : (() => { try { return new URL(f.url).hostname; } catch { return ""; } })(), lastSync: f.last_sync, error: f.last_error, count: f.event_count });
+
+// ---------- Google Kalender (lesetilgang) ----------
+// Krever GOOGLE_CLIENT_ID/SECRET og Google Calendar API påslått i samme Google Cloud-prosjekt.
+// Redirect-URI: <PUBLIC_URL>/auth/gcal/callback. Refresh-token krypteres med AES-256-GCM.
+const GCAL_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+const tokenKey = () => crypto.createHash("sha256").update(process.env.TOKEN_KEY || G_SECRET || "tumli-lokal").digest();
+function encTok(t) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", tokenKey(), iv); const enc = Buffer.concat([c.update(t, "utf8"), c.final()]); return [iv, c.getAuthTag(), enc].map((b) => b.toString("base64url")).join("."); }
+function decTok(s) { const [iv, tag, enc] = String(s).split(".").map((x) => Buffer.from(x, "base64url")); const d = crypto.createDecipheriv("aes-256-gcm", tokenKey(), iv); d.setAuthTag(tag); return Buffer.concat([d.update(enc), d.final()]).toString("utf8"); }
+const accessCache = new Map(); // token_id -> { token, exp }
+async function gAccess(tokenId) {
+  const c = accessCache.get(tokenId); if (c && c.exp > Date.now() + 60e3) return c.token;
+  const { rows } = await pool.query(`select refresh_enc from google_tokens where id = $1`, [tokenId]);
+  if (!rows[0]) throw new Error("Google-koblingen finnes ikke lenger. Koble til på nytt.");
+  const r = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: G_ID, client_secret: G_SECRET, refresh_token: decTok(rows[0].refresh_enc), grant_type: "refresh_token" }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) throw new Error(j.error === "invalid_grant" ? "Tilgangen til Google Kalender er trukket tilbake. Koble til på nytt." : "Får ikke kontakt med Google Kalender.");
+  accessCache.set(tokenId, { token: j.access_token, exp: Date.now() + (j.expires_in || 3000) * 1000 });
+  return j.access_token;
+}
+async function gGet(tokenId, path, params) {
+  const r = await fetch("https://www.googleapis.com/calendar/v3/" + path + (params ? "?" + new URLSearchParams(params) : ""), { headers: { Authorization: "Bearer " + (await gAccess(tokenId)) } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(r.status === 404 ? "Kalenderen finnes ikke lenger i Google." : r.status === 403 ? "Google Calendar API er ikke slått på, eller tilgangen mangler." : `Google Kalender svarte med feil ${r.status}.`);
+  return j;
+}
+async function gcalEvents(feed) {
+  const out = []; let pageToken = "";
+  const timeMin = new Date(Date.now() - FEED_PAST_DAYS * 864e5).toISOString(), timeMax = new Date(Date.now() + FEED_FUTURE_DAYS * 864e5).toISOString();
+  do {
+    const j = await gGet(feed.token_id, `calendars/${encodeURIComponent(feed.gcal_id)}/events`, { singleEvents: "true", orderBy: "startTime", timeMin, timeMax, maxResults: "2500", ...(pageToken ? { pageToken } : {}) });
+    for (const ev of j.items || []) {
+      if (out.length >= FEED_MAX_EVENTS) break;
+      if (ev.status === "cancelled" || !ev.start) continue;
+      let date, st = "", en = "";
+      if (ev.start.date) date = ev.start.date;
+      else { const s = oslo(new Date(ev.start.dateTime)); date = s.date; st = s.time; if (ev.end && ev.end.dateTime) { const e = oslo(new Date(ev.end.dateTime)); if (e.date === s.date) en = e.time; } }
+      out.push({ uid: String(ev.id), title: clean(ev.summary || "", 120) || "Avtale", date, start: st, end: en, place: clean(ev.location || "", 200), note: clean(String(ev.description || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), 300) });
+    }
+    pageToken = j.nextPageToken || "";
+  } while (pageToken && out.length < FEED_MAX_EVENTS);
+  return out;
+}
+
+app.get("/auth/gcal", throttle(30, 15 * 60e3), wrap(auth), parentOnly, (req, res) => {
+  if (!googleOn()) return gFail(res, "Google er ikke slått på ennå.");
+  const state = token();
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  res.append("Set-Cookie", `fl_gc=${state}; Path=/auth/gcal; Max-Age=600; HttpOnly; SameSite=Lax${secure}`);
+  const q = new URLSearchParams({ client_id: G_ID, redirect_uri: publicBase(req) + "/auth/gcal/callback", response_type: "code", scope: "openid email " + GCAL_SCOPE,
+    state, access_type: "offline", prompt: "consent", include_granted_scopes: "true", login_hint: req.user.email || "" });
+  res.redirect("https://accounts.google.com/o/oauth2/v2/auth?" + q);
+});
+app.get("/auth/gcal/callback", throttle(30, 15 * 60e3), wrap(auth), parentOnly, wrap(async (req, res) => {
+  const st = parseCookies(req.headers.cookie).fl_gc || "";
+  res.append("Set-Cookie", "fl_gc=; Path=/auth/gcal; Max-Age=0; HttpOnly; SameSite=Lax");
+  if (req.query.error) return gFail(res, "Koblingen til Google Kalender ble avbrutt.");
+  if (!st || st !== req.query.state || !req.query.code) return gFail(res, "Koblingen tok for lang tid. Prøv igjen.");
+  if (!String(req.query.scope || "").includes(GCAL_SCOPE)) return gFail(res, "Du må krysse av for at Tumli kan se kalenderne dine.");
+  const tr = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ code: String(req.query.code), client_id: G_ID, client_secret: G_SECRET, redirect_uri: publicBase(req) + "/auth/gcal/callback", grant_type: "authorization_code" }) });
+  const tj = await tr.json().catch(() => ({}));
+  if (!tr.ok || !tj.refresh_token) { console.error("Google Kalender token-feil:", tr.status, tj.error); return gFail(res, "Kunne ikke koble til Google Kalender. Prøv igjen."); }
+  let email = ""; try { email = JSON.parse(Buffer.from(String(tj.id_token).split(".")[1], "base64url").toString()).email || ""; } catch {}
+  const { rows } = await pool.query(`insert into google_tokens (family_id, user_id, email, refresh_enc) values ($1, $2, $3, $4) returning id`, [req.user.family_id, req.user.id, clean(email, 200), encTok(tj.refresh_token)]);
+  accessCache.set(rows[0].id, { token: tj.access_token, exp: Date.now() + (tj.expires_in || 3000) * 1000 });
+  res.redirect("/?gcal=" + rows[0].id);
+}));
+async function ownToken(req, res) {
+  const { rows } = await pool.query(`select id, email from google_tokens where id::text = $1 and family_id = $2`, [clean(req.params.tid, 60), req.user.family_id]);
+  if (!rows[0]) { res.status(404).json({ error: "Fant ikke Google-koblingen. Koble til på nytt." }); return null; }
+  return rows[0];
+}
+app.get("/api/gcal/:tid/calendars", wrap(auth), parentOnly, wrap(async (req, res) => {
+  const t = await ownToken(req, res); if (!t) return;
+  const j = await gGet(t.id, "users/me/calendarList", { maxResults: "250", minAccessRole: "reader" });
+  const used = new Set((await pool.query(`select gcal_id from feeds where family_id = $1 and kind = 'gcal'`, [req.user.family_id])).rows.map((r) => r.gcal_id));
+  res.json({ email: t.email, calendars: (j.items || []).map((c) => ({ id: c.id, name: clean(c.summaryOverride || c.summary || "", 60), primary: !!c.primary, color: /^#[0-9a-f]{6}$/i.test(c.backgroundColor || "") ? c.backgroundColor : "", added: used.has(c.id) })) });
+}));
+app.post("/api/gcal/:tid/feeds", throttle(20, 60 * 60e3), wrap(auth), parentOnly, wrap(async (req, res) => {
+  const t = await ownToken(req, res); if (!t) return;
+  const list = Array.isArray(req.body.calendars) ? req.body.calendars.slice(0, 10) : [];
+  if (!list.length) return res.status(400).json({ error: "Velg minst én kalender." });
+  const count = (await pool.query(`select count(*)::int n from feeds where family_id = $1`, [req.user.family_id])).rows[0].n;
+  if (count + list.length > 10) return res.status(400).json({ error: "Maks 10 kalendere og abonnement per familie." });
+  let total = 0; const errors = [];
+  for (const c of list) {
+    const gid = clean(c.id, 300), name = clean(c.name, 40) || "Google Kalender";
+    const who = Array.isArray(c.who) ? c.who.map((x) => clean(String(x), 40)).slice(0, 20) : [];
+    if (!gid) continue;
+    const ex = await pool.query(`select id from feeds where family_id = $1 and kind = 'gcal' and gcal_id = $2`, [req.user.family_id, gid]);
+    if (ex.rows[0]) continue;
+    const { rows } = await pool.query(`insert into feeds (family_id, name, url, who, kind, gcal_id, token_id) values ($1, $2, $3, $4, 'gcal', $5, $6) returning *`,
+      [req.user.family_id, name, "google:" + gid, JSON.stringify(who), gid, t.id]);
+    const r = await syncFeed(rows[0]);
+    if (r.ok) total += r.count; else errors.push(`${name}: ${r.error}`);
+  }
+  res.json({ ok: true, count: total, errors });
+}));
 
 app.get("/api/feeds", wrap(auth), wrap(async (req, res) => {
   const { rows } = await pool.query(`select * from feeds where family_id = $1 order by created_at`, [req.user.family_id]);
@@ -1452,8 +1562,17 @@ app.post("/api/feeds/:id/sync", throttle(30, 60 * 60e3), wrap(auth), wrap(async 
 }));
 app.delete("/api/feeds/:id", wrap(auth), wrap(async (req, res) => {
   const id = clean(req.params.id, 60);
-  const { rows } = await pool.query(`delete from feeds where id::text = $1 and family_id = $2 returning id`, [id, req.user.family_id]);
+  const { rows } = await pool.query(`delete from feeds where id::text = $1 and family_id = $2 returning id, token_id`, [id, req.user.family_id]);
   if (rows[0]) await pool.query(`delete from events where family_id = $1 and data->>'source' = $2`, [req.user.family_id, id]);
+  // Siste Google-kalender fjernet: trekk tilbake tilgangen hos Google og slett nøkkelen
+  if (rows[0] && rows[0].token_id) {
+    const left = await pool.query(`select 1 from feeds where token_id = $1 limit 1`, [rows[0].token_id]);
+    if (!left.rows[0]) {
+      const t = await pool.query(`delete from google_tokens where id = $1 returning refresh_enc`, [rows[0].token_id]);
+      accessCache.delete(rows[0].token_id);
+      if (t.rows[0]) { try { await fetch("https://oauth2.googleapis.com/revoke", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: decTok(t.rows[0].refresh_enc) }) }); } catch {} }
+    }
+  }
   res.json({ ok: true });
 }));
 
@@ -1579,7 +1698,7 @@ app.use((err, req, res, next) => {
 
 // Expired sessions/invites are cleaned up hourly
 setInterval(() => {
-  pool.query(`delete from password_resets where expires_at < now() - interval '1 day'; delete from activity where day < now() - interval '400 days'; delete from sessions where expires_at < now(); delete from invites where expires_at < now() - interval '30 days'; delete from notes where data->>'date' < to_char(now() - interval '30 days', 'YYYY-MM-DD'); delete from confirmations where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); delete from help_requests where expires_at < now() - interval '30 days'; delete from skips where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); update chore_runs set photo_id = null where photo_id in (select id from photos where created_at < now() - interval '30 days'); delete from photos where created_at < now() - interval '30 days'`).catch(() => {});
+  pool.query(`delete from password_resets where expires_at < now() - interval '1 day'; delete from activity where day < now() - interval '400 days'; delete from sessions where expires_at < now(); delete from invites where expires_at < now() - interval '30 days'; delete from notes where data->>'date' < to_char(now() - interval '30 days', 'YYYY-MM-DD'); delete from confirmations where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); delete from help_requests where expires_at < now() - interval '30 days'; delete from skips where date < to_char(now() - interval '60 days', 'YYYY-MM-DD'); update chore_runs set photo_id = null where photo_id in (select id from photos where created_at < now() - interval '30 days'); delete from photos where created_at < now() - interval '30 days'; delete from google_tokens g where created_at < now() - interval '1 day' and not exists (select 1 from feeds f where f.token_id = g.id)`).catch(() => {});
 }, 3600e3);
 
 app.listen(PORT, () => console.log(`Tumli kjører på port ${PORT} (${APP_ENV}, versjon ${VERSION}${Sentry ? ", Sentry på" : ""})`));

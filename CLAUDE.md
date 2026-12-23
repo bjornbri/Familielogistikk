@@ -56,11 +56,19 @@ Målet er App Store/Google Play i Norge, Sverige og Danmark.
 | `ADMIN_EMAILS` | nei | Kommaseparert, gir tilgang til `/admin` |
 | `RESEND_API_KEY`, `MAIL_FROM` | nei | E-post (glemt passord). Uten nøkkel logges lenken |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | nei | «Fortsett med Google» (`/auth/google`). Redirect-URI: `<PUBLIC_URL>/auth/google/callback`. Kontoer laget slik har `pw_set = false` og bekrefter sletting med «SLETT» |
+| `TOKEN_KEY` | nei | Nøkkel for å kryptere Google-tilgang (refresh-token). Uten den brukes `GOOGLE_CLIENT_SECRET`. Endres den, må alle koble til Google Kalender på nytt |
 | `SENTRY_DSN` | nei | Feillogging til Sentry (server + nettleser via `/api/client-error`) |
 | `PUBLIC_URL` | nei | Ellers brukes `RENDER_EXTERNAL_URL` |
 | `ALLOW_PRIVATE_FEEDS` | nei | Kun for lokal test av kalenderabonnement |
 
 `RENDER_GIT_COMMIT` settes av Render og vises som versjon i `/healthz` og `/admin`.
+
+## Google Kalender
+
+«Koble til Google Kalender» (`/auth/gcal` → `/auth/gcal/callback`, scope `calendar.readonly`, `access_type=offline`).
+Refresh-token lagres kryptert i `google_tokens`; hver valgt kalender blir en rad i `feeds` med `kind = 'gcal'`
+og synkroniseres sammen med iCal-abonnementene hver halvtime. Når siste Google-kalender fjernes, trekkes
+tilgangen tilbake hos Google. Krever Google Calendar API påslått og redirect-URI `<PUBLIC_URL>/auth/gcal/callback`.
 
 ## Drift og overvåking
 
