@@ -293,7 +293,7 @@ app.disable("x-powered-by");
 // vennlig feilside, /healthz svarer 503, og den prøver å koble til igjen hvert 15. sekund.
 let dbReady = false, dbError = "";
 app.use((req, res, next) => {
-  if (dbReady || req.path === "/healthz" || /\.(png|svg|ico|webmanifest|js|css|woff2?)$/.test(req.path)) return next();
+  if (dbReady || req.path === "/healthz" || req.path === "/livez" || /\.(png|svg|ico|webmanifest|js|css|woff2?)$/.test(req.path)) return next();
   res.setHeader("Cache-Control", "no-store");
   if (req.path.startsWith("/api/")) return res.status(503).json({ error: "Tumli er utilgjengelig akkurat nå. Prøv igjen om litt." });
   res.status(503).type("html").send(`<!doctype html><html lang="nb"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><title>Tumli</title>
@@ -1656,6 +1656,10 @@ app.get("/auth/google/callback", throttle(30, 15 * 60e3), wrap(async (req, res) 
   } catch (e) { await client.query("rollback").catch(() => {}); throw e; } finally { client.release(); }
 }));
 
+// Render bruker /livez: svarer 200 så lenge appen kjører, så en ny versjon kan gå live
+// selv om databasen er nede (da viser appen en feilside og kobler til igjen av seg selv).
+// /healthz sjekker også databasen og brukes til oppetidsvarsel.
+app.get("/livez", (req, res) => { res.setHeader("Cache-Control", "no-store"); res.json({ ok: true, db: dbReady, version: VERSION }); });
 app.get("/healthz", async (req, res) => {
   let db = false;
   try { await Promise.race([pool.query("select 1"), new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 3000))]); db = true; } catch {}

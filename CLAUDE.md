@@ -72,8 +72,10 @@ tilgangen tilbake hos Google. Krever Google Calendar API påslått og redirect-U
 
 ## Drift og overvåking
 
+- **`GET /livez`** – svarer alltid 200 når appen kjører. Render bruker denne som helsesjekk,
+  så nye versjoner går live også når databasen er nede.
 - **`GET /healthz`** → `{"ok":true,"db":true,"version":"abc1234","env":"produksjon"}`.
-  Svarer 503 hvis databasen ikke svarer innen 3 sekunder. Brukes av Render og
+  Svarer 503 hvis databasen ikke svarer innen 3 sekunder. Brukes av
   oppetidsovervåking (UptimeRobot e.l.).
 - **`GET /api/status`** – offentlig driftsmelding. Settes i `/admin`
   (`PUT /api/admin/status`, nivå `info`/`down`) og vises som stripe øverst i appen.

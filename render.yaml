@@ -10,7 +10,7 @@ services:
     branch: main
     buildCommand: npm ci
     startCommand: npm start
-    healthCheckPath: /healthz
+    healthCheckPath: /livez
     envVars:
       - key: NODE_ENV
         value: production
@@ -45,7 +45,7 @@ services:
     branch: staging
     buildCommand: npm ci
     startCommand: npm start
-    healthCheckPath: /healthz
+    healthCheckPath: /livez
     envVars:
       - key: NODE_ENV
         value: production
