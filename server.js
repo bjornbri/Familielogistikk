@@ -293,6 +293,7 @@ app.disable("x-powered-by");
 // vennlig feilside, /healthz svarer 503, og den prøver å koble til igjen hvert 15. sekund.
 let dbReady = false, dbError = "";
 app.use((req, res, next) => {
+  if (req.path === "/robots.txt") return res.type("text/plain").send("User-agent: *\nDisallow: /h/\nDisallow: /api/\nDisallow: /admin\n");
   if (dbReady || req.path === "/healthz" || req.path === "/livez" || /\.(png|svg|ico|webmanifest|js|css|woff2?)$/.test(req.path)) return next();
   res.setHeader("Cache-Control", "no-store");
   if (req.path.startsWith("/api/")) return res.status(503).json({ error: "Tumli er utilgjengelig akkurat nå. Prøv igjen om litt." });
